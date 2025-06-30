@@ -16,7 +16,7 @@ use std::str::FromStr;
 
 use crate::setup_rustls_default_crypto_provider;
 use supabase_wrappers::prelude::*;
-use gcp_bigquery_client::auth::create_file_token_authenticator;
+use gcp_bigquery_client::auth::create_shell_script_authenticator;
 
 #[wrappers_fdw(
     version = "0.1.6",
@@ -182,40 +182,37 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
             .unwrap_or_else(|| "https://bigquery.googleapis.com/bigquery/v2".to_string());
 
         ret.client = None;
-        // Authentication using built-in file token authenticator
-        if let Ok(token_file_path) = std::env::var("GCP_ACCESS_TOKEN_PATH") {
-            match ret.rt.block_on(create_file_token_authenticator(&token_file_path)) {
-                Ok(authenticator) => {
-                    ret.client = match ret.rt.block_on(
-                        ClientBuilder::new()
-                            .with_v2_base_url(api_endpoint)
-                            .build_from_authenticator(authenticator),
-                    ) {
-                        Ok(client) => {
-                            Some(client)
-                        }
-                        Err(err) => {
-                            report_error(
-                                PgSqlErrorCode::ERRCODE_FDW_ERROR,
-                                &format!("create client failed: {}", err),
-                            );
-                            None
-                        }
-                    };
-                }
-                Err(err) => {
-                    report_error(
-                        PgSqlErrorCode::ERRCODE_FDW_ERROR,
-                        &format!("Failed to create authenticator: {}", err),
-                    );
-                }
+        // Authentication using shell script authenticator
+        let script_path = std::env::var("SHELL_SCRIPT_AUTHENTICATOR_PATH")
+            .unwrap_or_else(|_| "/usr/local/bin/auth_token.sh".to_string());
+            
+        pgrx::log!("BigQuery FDW - Creating shell script authenticator with script: {}", script_path);
+        match ret.rt.block_on(create_shell_script_authenticator(&script_path)) {
+            Ok(authenticator) => {
+                ret.client = match ret.rt.block_on(
+                    ClientBuilder::new()
+                        .with_v2_base_url(api_endpoint)
+                        .build_from_authenticator(authenticator),
+                ) {
+                    Ok(client) => {
+                        Some(client)
+                    }
+                    Err(err) => {
+                        report_error(
+                            PgSqlErrorCode::ERRCODE_FDW_ERROR,
+                            &format!("create client failed: {}", err),
+                        );
+                        None
+                    }
+                };
             }
-        } else {
-            report_error(
-                PgSqlErrorCode::ERRCODE_FDW_ERROR,
-                &format!(" No GCP_ACCESS_TOKEN_PATH set, authentication require"),
-            );
-        };
+            Err(err) => {
+                report_error(
+                    PgSqlErrorCode::ERRCODE_FDW_ERROR,
+                    &format!("Failed to create authenticator: {}", err),
+                );
+            }
+        }
 
         if !ret.client.is_some() {
             report_error(
@@ -255,9 +252,6 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
             .get("location")
             .map(|t| t.to_owned())
             .unwrap_or_else(|| "US".to_string());
-        
-        pgrx::log!("BigQuery FDW - Using location: {}", location);
-        pgrx::log!("BigQuery FDW - Project: {}, Dataset: {}, Table: {}", self.project_id, self.dataset_id, self.table);
 
         let mut timeout: i32 = 30_000;
         if let Some(timeout_str) = options.get("timeout") {
@@ -278,8 +272,6 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
             let mut req = QueryRequest::new(sql);
             req.location = Some(location.clone());
             req.timeout_ms = Some(timeout);
-            
-            pgrx::log!("BigQuery FDW - Query request - Location: {:?}, Timeout: {:?}ms", req.location, req.timeout_ms);
 
             pgrx::log!("BigQuery FDW - Starting query execution with timeout: {}ms", timeout);
             pgrx::log!("BigQuery FDW - About to call block_on for query execution");

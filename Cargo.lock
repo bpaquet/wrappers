@@ -3069,7 +3069,7 @@ dependencies = [
 [[package]]
 name = "gcp-bigquery-client"
 version = "0.25.1"
-source = "git+https://github.com/bpaquet/gcp-bigquery-client?rev=6877cd0#6877cd06bfc8cc354043bd1adfa06b6fbb720e5d"
+source = "git+https://github.com/bpaquet/gcp-bigquery-client?rev=d70ac52#d70ac526a6d439f2ca3e5b2764d735f4a3e73611"
 dependencies = [
  "async-stream",
  "async-trait",
