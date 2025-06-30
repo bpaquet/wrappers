@@ -162,11 +162,21 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
     fn new(server: ForeignServer) -> Result<Self, BigQueryFdwError> {
         setup_rustls_default_crypto_provider();
 
+        let project_id = server.options.get("project_id")
+            .map(|s| s.to_string())
+            .or_else(|| std::env::var("PROJECT_ID").ok())
+            .ok_or_else(|| BigQueryFdwError::OptionsError(OptionsError::OptionNameNotFound("project_id option or PROJECT_ID environment variable not set".to_string())))?;
+
+        let dataset_id = server.options.get("dataset_id")
+            .map(|s| s.to_string())
+            .or_else(|| std::env::var("DATASET_ID").ok())
+            .ok_or_else(|| BigQueryFdwError::OptionsError(OptionsError::OptionNameNotFound("dataset_id option or DATASET_ID environment variable not set".to_string())))?;
+
         let mut ret = BigQueryFdw {
             rt: create_async_runtime()?,
             client: None,
-            project_id: require_option("project_id", &server.options)?.to_string(),
-            dataset_id: require_option("dataset_id", &server.options)?.to_string(),
+            project_id,
+            dataset_id,
             table: "".to_string(),
             rowid_col: "".to_string(),
             tgt_cols: Vec::new(),
@@ -185,8 +195,7 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
         // Authentication using shell script authenticator
         let script_path = std::env::var("SHELL_SCRIPT_AUTHENTICATOR_PATH")
             .unwrap_or_else(|_| "/usr/local/bin/auth_token.sh".to_string());
-            
-        pgrx::log!("BigQuery FDW - Creating shell script authenticator with script: {}", script_path);
+
         match ret.rt.block_on(create_shell_script_authenticator(&script_path)) {
             Ok(authenticator) => {
                 ret.client = match ret.rt.block_on(
@@ -248,9 +257,9 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
         self.table = require_option("table", options)?.to_string();
         self.tgt_cols = columns.to_vec();
 
-        let location = options
-            .get("location")
-            .map(|t| t.to_owned())
+        let location = options.get("location")
+            .map(|s| s.to_string())
+            .or_else(|| std::env::var("LOCATION").ok())
             .unwrap_or_else(|| "US".to_string());
 
         let mut timeout: i32 = 30_000;
