@@ -184,37 +184,17 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
         ret.client = None;
         // Authentication using built-in file token authenticator
         if let Ok(token_file_path) = std::env::var("GCP_ACCESS_TOKEN_PATH") {
-            pgrx::log!("BigQuery FDW - Creating authenticator from token file: {}", token_file_path);
-            pgrx::log!("BigQuery FDW - API endpoint: {}", api_endpoint);
             match ret.rt.block_on(create_file_token_authenticator(&token_file_path)) {
                 Ok(authenticator) => {
-                    pgrx::log!("BigQuery FDW - File token authenticator created successfully");
-
-                    // Test the authenticator by calling access_token
-                    pgrx::log!("BigQuery FDW - Testing authenticator by calling access_token()...");
-                    match ret.rt.block_on(authenticator.access_token()) {
-                        Ok(token) => {
-                            pgrx::log!("BigQuery FDW - Authenticator access_token() successful, token length: {}", token.len());
-                            pgrx::log!("BigQuery FDW - Token preview: {}...", &token[..std::cmp::min(20, token.len())]);
-                        }
-                        Err(err) => {
-                            pgrx::log!("BigQuery FDW - Authenticator access_token() failed: {}", err);
-                            return Ok(ret);
-                        }
-                    }
-                    pgrx::log!("BigQuery FDW - About to call build_from_authenticator...");
-
                     ret.client = match ret.rt.block_on(
                         ClientBuilder::new()
                             .with_v2_base_url(api_endpoint)
                             .build_from_authenticator(authenticator),
                     ) {
                         Ok(client) => {
-                            pgrx::log!("BigQuery FDW - BigQuery client created successfully with file token authenticator");
                             Some(client)
                         }
                         Err(err) => {
-                            pgrx::log!("BigQuery FDW - Failed to create BigQuery client: {}", err);
                             report_error(
                                 PgSqlErrorCode::ERRCODE_FDW_ERROR,
                                 &format!("create client failed: {}", err),
@@ -224,17 +204,20 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
                     };
                 }
                 Err(err) => {
-                    pgrx::log!("BigQuery FDW - Failed to create file token authenticator: {}", err);
+                    report_error(
+                        PgSqlErrorCode::ERRCODE_FDW_ERROR,
+                        &format!("Failed to create authenticator: {}", err),
+                    );
                 }
             }
         } else {
-            pgrx::log!("BigQuery FDW - No GCP_ACCESS_TOKEN_PATH set, authentication required");
+            report_error(
+                PgSqlErrorCode::ERRCODE_FDW_ERROR,
+                &format!(" No GCP_ACCESS_TOKEN_PATH set, authentication require"),
+            );
         };
 
-        if ret.client.is_some() {
-            pgrx::log!("BigQuery FDW - Client authentication successful");
-        } else {
-            pgrx::log!("BigQuery FDW - Client authentication failed");
+        if !ret.client.is_some() {
             report_error(
                 PgSqlErrorCode::ERRCODE_FDW_ERROR,
                 "create client failed: authentication error",
@@ -272,6 +255,9 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
             .get("location")
             .map(|t| t.to_owned())
             .unwrap_or_else(|| "US".to_string());
+        
+        pgrx::log!("BigQuery FDW - Using location: {}", location);
+        pgrx::log!("BigQuery FDW - Project: {}, Dataset: {}, Table: {}", self.project_id, self.dataset_id, self.table);
 
         let mut timeout: i32 = 30_000;
         if let Some(timeout_str) = options.get("timeout") {
@@ -290,8 +276,10 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
             pgrx::log!("BigQuery FDW - Executing SQL: {}", sql);
             
             let mut req = QueryRequest::new(sql);
-            req.location = Some(location);
+            req.location = Some(location.clone());
             req.timeout_ms = Some(timeout);
+            
+            pgrx::log!("BigQuery FDW - Query request - Location: {:?}, Timeout: {:?}ms", req.location, req.timeout_ms);
 
             pgrx::log!("BigQuery FDW - Starting query execution with timeout: {}ms", timeout);
             pgrx::log!("BigQuery FDW - About to call block_on for query execution");
@@ -340,15 +328,33 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
                 }
                 Err(err) => {
                     pgrx::log!("BigQuery FDW - Query failed with error: {}", err);
+                    
+                    // Enhanced error logging for debugging
+                    let err_str = format!("{}", err);
+                    if err_str.contains("Not found") || err_str.contains("404") {
+                        pgrx::log!("BigQuery FDW - Dataset/Table not found. Verify:");
+                        pgrx::log!("BigQuery FDW - 1. Project ID: {}", self.project_id);
+                        pgrx::log!("BigQuery FDW - 2. Dataset ID: {}", self.dataset_id);
+                        pgrx::log!("BigQuery FDW - 3. Table name: {}", self.table);
+                        pgrx::log!("BigQuery FDW - 4. Location: {}", location);
+                        pgrx::log!("BigQuery FDW - 5. Service account has access to this dataset?");
+                        pgrx::log!("BigQuery FDW - 6. Dataset exists in this location/region?");
+                    }
+                    
                     self.scan_result = None;
                     report_error(
                         PgSqlErrorCode::ERRCODE_FDW_ERROR,
-                        &format!("query failed: {}", err),
+                        &format!("query failed: {} (Project: {}, Dataset: {}, Table: {}, Location: {})", 
+                                err, self.project_id, self.dataset_id, self.table, location),
                     );
                 }
             }
         } else {
             pgrx::log!("BigQuery FDW - No client available, authentication may have failed");
+            report_error(
+                PgSqlErrorCode::ERRCODE_FDW_ERROR,
+                &format!("Authentication failed"),
+            );
         }
 
         Ok(())
