@@ -265,29 +265,22 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
         }
 
         if let Some(client) = &self.client {
-            pgrx::log!("BigQuery FDW - Client is available, starting query");
             let sql = self.deparse(quals, columns, sorts, limit);
             pgrx::log!("BigQuery FDW - Executing SQL: {}", sql);
             
             let mut req = QueryRequest::new(sql);
             req.location = Some(location.clone());
             req.timeout_ms = Some(timeout);
-
-            pgrx::log!("BigQuery FDW - Starting query execution with timeout: {}ms", timeout);
-            pgrx::log!("BigQuery FDW - About to call block_on for query execution");
             
             // execute query on BigQuery
             match self.rt.block_on(client.job().query(&self.project_id, req)) {
                 Ok(resp) => {
-                    pgrx::log!("BigQuery FDW - Query response received, job_complete: {:?}", resp.job_complete);
                     if resp.job_complete == Some(false) {
-                        pgrx::log!("BigQuery FDW - Query timeout expired");
                         report_error(
                             PgSqlErrorCode::ERRCODE_FDW_ERROR,
                             &format!("query timeout {}ms expired", timeout),
                         );
                     } else {
-                        pgrx::log!("BigQuery FDW - Query completed successfully");
                         stats::inc_stats(
                             Self::FDW_NAME,
                             stats::Metric::RowsIn,
@@ -319,20 +312,6 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
                     }
                 }
                 Err(err) => {
-                    pgrx::log!("BigQuery FDW - Query failed with error: {}", err);
-                    
-                    // Enhanced error logging for debugging
-                    let err_str = format!("{}", err);
-                    if err_str.contains("Not found") || err_str.contains("404") {
-                        pgrx::log!("BigQuery FDW - Dataset/Table not found. Verify:");
-                        pgrx::log!("BigQuery FDW - 1. Project ID: {}", self.project_id);
-                        pgrx::log!("BigQuery FDW - 2. Dataset ID: {}", self.dataset_id);
-                        pgrx::log!("BigQuery FDW - 3. Table name: {}", self.table);
-                        pgrx::log!("BigQuery FDW - 4. Location: {}", location);
-                        pgrx::log!("BigQuery FDW - 5. Service account has access to this dataset?");
-                        pgrx::log!("BigQuery FDW - 6. Dataset exists in this location/region?");
-                    }
-                    
                     self.scan_result = None;
                     report_error(
                         PgSqlErrorCode::ERRCODE_FDW_ERROR,
@@ -342,7 +321,6 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
                 }
             }
         } else {
-            pgrx::log!("BigQuery FDW - No client available, authentication may have failed");
             report_error(
                 PgSqlErrorCode::ERRCODE_FDW_ERROR,
                 &format!("Authentication failed"),
