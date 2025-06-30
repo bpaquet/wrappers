@@ -18,10 +18,8 @@ mod tests {
                 r#"CREATE SERVER my_bigquery_server
                          FOREIGN DATA WRAPPER bigquery_wrapper
                          OPTIONS (
-                           project_id 'test_project',
-                           dataset_id 'test_dataset',
-                           api_endpoint 'http://localhost:9111',
-                           mock_auth 'true'
+                           project_id 'prj-test-bigquery-iam',
+                           dataset_id 'test'
                          )"#,
                 None,
                 &[],
@@ -46,7 +44,8 @@ mod tests {
                   SERVER my_bigquery_server
                   OPTIONS (
                     table 'test_table',
-                    rowid_column 'id'
+                    rowid_column 'id',
+                    location 'EU'
                   )
              "#,
                 None,
@@ -61,7 +60,8 @@ mod tests {
                   )
                   SERVER my_bigquery_server
                   OPTIONS (
-                    table '(select id, upper(name) as name from `test_project.test_dataset.test_table`)'
+                    table '(select id, upper(name) as name from `test_project.test_dataset.test_table`)',
+                    location 'EU'
                   )
              "#,
                 None,
