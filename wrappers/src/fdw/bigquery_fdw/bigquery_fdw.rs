@@ -1,5 +1,4 @@
 use crate::stats;
-use futures::executor;
 use gcp_bigquery_client::{
     client_builder::ClientBuilder,
     model::{
@@ -17,6 +16,7 @@ use std::str::FromStr;
 
 use crate::setup_rustls_default_crypto_provider;
 use supabase_wrappers::prelude::*;
+use gcp_bigquery_client::auth::create_file_token_authenticator;
 
 #[wrappers_fdw(
     version = "0.1.6",
@@ -35,7 +35,6 @@ pub(crate) struct BigQueryFdw {
     job_ref: Option<JobReference>,
     page_token: Option<String>,
     scan_result: Option<ResultSet>,
-    auth_mock: Option<GoogleAuthMock>,
 }
 
 impl BigQueryFdw {
@@ -174,16 +173,7 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
             job_ref: None,
             page_token: None,
             scan_result: None,
-            auth_mock: None,
         };
-
-        // Is authentication mocked
-        let mock_auth: bool = server
-            .options
-            .get("mock_auth")
-            .map(|t| t.to_owned())
-            .unwrap_or_else(|| "false".to_string())
-            == *"true";
 
         let api_endpoint = server
             .options
@@ -191,54 +181,65 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
             .map(|t| t.to_owned())
             .unwrap_or_else(|| "https://bigquery.googleapis.com/bigquery/v2".to_string());
 
-        let sa_key_json = match mock_auth {
-            true => {
-                // Key file is not required if we're mocking auth
-                let auth_mock = executor::block_on(GoogleAuthMock::start());
-                executor::block_on(auth_mock.mock_token(1));
-                let auth_mock_uri = auth_mock.uri();
-                let dummy_auth_config = dummy_configuration(&auth_mock_uri);
-                ret.auth_mock = Some(auth_mock);
-                serde_json::to_string_pretty(&dummy_auth_config)
-                    .expect("dummy auth config should not fail to serialize")
-            }
-            false => match server.options.get("sa_key") {
-                Some(sa_key) => sa_key.to_owned(),
-                None => {
-                    let sa_key_id = require_option("sa_key_id", &server.options)?;
-                    match get_vault_secret(sa_key_id) {
-                        Some(sa_key) => sa_key,
-                        None => return Ok(ret),
+        ret.client = None;
+        // Authentication using built-in file token authenticator
+        if let Ok(token_file_path) = std::env::var("GCP_ACCESS_TOKEN_PATH") {
+            pgrx::log!("BigQuery FDW - Creating authenticator from token file: {}", token_file_path);
+            pgrx::log!("BigQuery FDW - API endpoint: {}", api_endpoint);
+            match ret.rt.block_on(create_file_token_authenticator(&token_file_path)) {
+                Ok(authenticator) => {
+                    pgrx::log!("BigQuery FDW - File token authenticator created successfully");
+
+                    // Test the authenticator by calling access_token
+                    pgrx::log!("BigQuery FDW - Testing authenticator by calling access_token()...");
+                    match ret.rt.block_on(authenticator.access_token()) {
+                        Ok(token) => {
+                            pgrx::log!("BigQuery FDW - Authenticator access_token() successful, token length: {}", token.len());
+                            pgrx::log!("BigQuery FDW - Token preview: {}...", &token[..std::cmp::min(20, token.len())]);
+                        }
+                        Err(err) => {
+                            pgrx::log!("BigQuery FDW - Authenticator access_token() failed: {}", err);
+                            return Ok(ret);
+                        }
                     }
+                    pgrx::log!("BigQuery FDW - About to call build_from_authenticator...");
+
+                    ret.client = match ret.rt.block_on(
+                        ClientBuilder::new()
+                            .with_v2_base_url(api_endpoint)
+                            .build_from_authenticator(authenticator),
+                    ) {
+                        Ok(client) => {
+                            pgrx::log!("BigQuery FDW - BigQuery client created successfully with file token authenticator");
+                            Some(client)
+                        }
+                        Err(err) => {
+                            pgrx::log!("BigQuery FDW - Failed to create BigQuery client: {}", err);
+                            report_error(
+                                PgSqlErrorCode::ERRCODE_FDW_ERROR,
+                                &format!("create client failed: {}", err),
+                            );
+                            None
+                        }
+                    };
                 }
-            },
+                Err(err) => {
+                    pgrx::log!("BigQuery FDW - Failed to create file token authenticator: {}", err);
+                }
+            }
+        } else {
+            pgrx::log!("BigQuery FDW - No GCP_ACCESS_TOKEN_PATH set, authentication required");
         };
 
-        let sa_key = match yup_oauth2::parse_service_account_key(sa_key_json.as_bytes()) {
-            Ok(sa_key) => sa_key,
-            Err(err) => {
-                report_error(
-                    PgSqlErrorCode::ERRCODE_FDW_ERROR,
-                    &format!("parse service account key JSON failed: {}", err),
-                );
-                return Ok(ret);
-            }
-        };
-
-        ret.client = match ret.rt.block_on(
-            ClientBuilder::new()
-                .with_v2_base_url(api_endpoint)
-                .build_from_service_account_key(sa_key, false),
-        ) {
-            Ok(client) => Some(client),
-            Err(err) => {
-                report_error(
-                    PgSqlErrorCode::ERRCODE_FDW_ERROR,
-                    &format!("create client failed: {}", err),
-                );
-                None
-            }
-        };
+        if ret.client.is_some() {
+            pgrx::log!("BigQuery FDW - Client authentication successful");
+        } else {
+            pgrx::log!("BigQuery FDW - Client authentication failed");
+            report_error(
+                PgSqlErrorCode::ERRCODE_FDW_ERROR,
+                "create client failed: authentication error",
+            );
+        }
 
         stats::inc_stats(Self::FDW_NAME, stats::Metric::CreateTimes, 1);
 
@@ -284,20 +285,29 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
         }
 
         if let Some(client) = &self.client {
+            pgrx::log!("BigQuery FDW - Client is available, starting query");
             let sql = self.deparse(quals, columns, sorts, limit);
+            pgrx::log!("BigQuery FDW - Executing SQL: {}", sql);
+            
             let mut req = QueryRequest::new(sql);
             req.location = Some(location);
             req.timeout_ms = Some(timeout);
 
+            pgrx::log!("BigQuery FDW - Starting query execution with timeout: {}ms", timeout);
+            pgrx::log!("BigQuery FDW - About to call block_on for query execution");
+            
             // execute query on BigQuery
             match self.rt.block_on(client.job().query(&self.project_id, req)) {
                 Ok(resp) => {
+                    pgrx::log!("BigQuery FDW - Query response received, job_complete: {:?}", resp.job_complete);
                     if resp.job_complete == Some(false) {
+                        pgrx::log!("BigQuery FDW - Query timeout expired");
                         report_error(
                             PgSqlErrorCode::ERRCODE_FDW_ERROR,
                             &format!("query timeout {}ms expired", timeout),
                         );
                     } else {
+                        pgrx::log!("BigQuery FDW - Query completed successfully");
                         stats::inc_stats(
                             Self::FDW_NAME,
                             stats::Metric::RowsIn,
@@ -329,6 +339,7 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
                     }
                 }
                 Err(err) => {
+                    pgrx::log!("BigQuery FDW - Query failed with error: {}", err);
                     self.scan_result = None;
                     report_error(
                         PgSqlErrorCode::ERRCODE_FDW_ERROR,
@@ -336,6 +347,8 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
                     );
                 }
             }
+        } else {
+            pgrx::log!("BigQuery FDW - No client available, authentication may have failed");
         }
 
         Ok(())
@@ -512,82 +525,3 @@ impl ForeignDataWrapper<BigQueryFdwError> for BigQueryFdw {
 }
 
 use crate::fdw::bigquery_fdw::{BigQueryFdwError, BigQueryFdwResult};
-use auth_mock::GoogleAuthMock;
-
-mod auth_mock {
-    use serde::Serialize;
-    use std::ops::Deref;
-    use wiremock::{
-        matchers::{method, path},
-        Mock, MockServer, ResponseTemplate, Times,
-    };
-
-    pub const AUTH_TOKEN_ENDPOINT: &str = "/:o/oauth2/token";
-
-    pub struct GoogleAuthMock {
-        server: MockServer,
-    }
-
-    impl Deref for GoogleAuthMock {
-        type Target = MockServer;
-
-        fn deref(&self) -> &Self::Target {
-            &self.server
-        }
-    }
-
-    impl GoogleAuthMock {
-        pub async fn start() -> Self {
-            Self {
-                server: MockServer::start().await,
-            }
-        }
-    }
-
-    #[derive(Eq, PartialEq, Serialize, Debug, Clone)]
-    pub struct Token {
-        access_token: String,
-        token_type: String,
-        expires_in: u32,
-    }
-
-    impl Token {
-        fn fake() -> Self {
-            Self {
-                access_token: "aaaa".to_string(),
-                token_type: "bearer".to_string(),
-                expires_in: 9999999,
-            }
-        }
-    }
-
-    impl GoogleAuthMock {
-        /// Mock token, given how many times the endpoint will be called.
-        pub async fn mock_token<T: Into<Times>>(&self, n_times: T) {
-            let response = ResponseTemplate::new(200).set_body_json(Token::fake());
-            Mock::given(method("POST"))
-                .and(path(AUTH_TOKEN_ENDPOINT))
-                .respond_with(response)
-                .named("mock token")
-                .expect(n_times)
-                .mount(self)
-                .await;
-        }
-    }
-}
-
-pub fn dummy_configuration(oauth_server: &str) -> serde_json::Value {
-    let oauth_endpoint = format!("{}/:o/oauth2", oauth_server);
-    serde_json::json!({
-      "type": "service_account",
-      "project_id": "dummy",
-      "private_key_id": "dummy",
-      "private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvwIBADANBgkqhkiG9w0BAQEFAASCBKkwggSlAgEAAoIBAQDNk6cKkWP/4NMu\nWb3s24YHfM639IXzPtTev06PUVVQnyHmT1bZgQ/XB6BvIRaReqAqnQd61PAGtX3e\n8XocTw+u/ZfiPJOf+jrXMkRBpiBh9mbyEIqBy8BC20OmsUc+O/YYh/qRccvRfPI7\n3XMabQ8eFWhI6z/t35oRpvEVFJnSIgyV4JR/L/cjtoKnxaFwjBzEnxPiwtdy4olU\nKO/1maklXexvlO7onC7CNmPAjuEZKzdMLzFszikCDnoKJC8k6+2GZh0/JDMAcAF4\nwxlKNQ89MpHVRXZ566uKZg0MqZqkq5RXPn6u7yvNHwZ0oahHT+8ixPPrAEjuPEKM\nUPzVRz71AgMBAAECggEAfdbVWLW5Befkvam3hea2+5xdmeN3n3elrJhkiXxbAhf3\nE1kbq9bCEHmdrokNnI34vz0SWBFCwIiWfUNJ4UxQKGkZcSZto270V8hwWdNMXUsM\npz6S2nMTxJkdp0s7dhAUS93o9uE2x4x5Z0XecJ2ztFGcXY6Lupu2XvnW93V9109h\nkY3uICLdbovJq7wS/fO/AL97QStfEVRWW2agIXGvoQG5jOwfPh86GZZRYP9b8VNw\ntkAUJe4qpzNbWs9AItXOzL+50/wsFkD/iWMGWFuU8DY5ZwsL434N+uzFlaD13wtZ\n63D+tNAxCSRBfZGQbd7WxJVFfZe/2vgjykKWsdyNAQKBgQDnEBgSI836HGSRk0Ub\nDwiEtdfh2TosV+z6xtyU7j/NwjugTOJEGj1VO/TMlZCEfpkYPLZt3ek2LdNL66n8\nDyxwzTT5Q3D/D0n5yE3mmxy13Qyya6qBYvqqyeWNwyotGM7hNNOix1v9lEMtH5Rd\nUT0gkThvJhtrV663bcAWCALmtQKBgQDjw2rYlMUp2TUIa2/E7904WOnSEG85d+nc\norhzthX8EWmPgw1Bbfo6NzH4HhebTw03j3NjZdW2a8TG/uEmZFWhK4eDvkx+rxAa\n6EwamS6cmQ4+vdep2Ac4QCSaTZj02YjHb06Be3gptvpFaFrotH2jnpXxggdiv8ul\n6x+ooCffQQKBgQCR3ykzGoOI6K/c75prELyR+7MEk/0TzZaAY1cSdq61GXBHLQKT\nd/VMgAN1vN51pu7DzGBnT/dRCvEgNvEjffjSZdqRmrAVdfN/y6LSeQ5RCfJgGXSV\nJoWVmMxhCNrxiX3h01Xgp/c9SYJ3VD54AzeR/dwg32/j/oEAsDraLciXGQKBgQDF\nMNc8k/DvfmJv27R06Ma6liA6AoiJVMxgfXD8nVUDW3/tBCVh1HmkFU1p54PArvxe\nchAQqoYQ3dUMBHeh6ZRJaYp2ATfxJlfnM99P1/eHFOxEXdBt996oUMBf53bZ5cyJ\n/lAVwnQSiZy8otCyUDHGivJ+mXkTgcIq8BoEwERFAQKBgQDmImBaFqoMSVihqHIf\nDa4WZqwM7ODqOx0JnBKrKO8UOc51J5e1vpwP/qRpNhUipoILvIWJzu4efZY7GN5C\nImF9sN3PP6Sy044fkVPyw4SYEisxbvp9tfw8Xmpj/pbmugkB2ut6lz5frmEBoJSN\n3osZlZTgx+pM3sO6ITV6U4ID2Q==\n-----END PRIVATE KEY-----\n",
-      "client_email": "dummy@developer.gserviceaccount.com",
-      "client_id": "dummy",
-      "auth_uri": format!("{}/auth", oauth_endpoint),
-      "token_uri": format!("{}{}", oauth_server, auth_mock::AUTH_TOKEN_ENDPOINT),
-      "auth_provider_x509_cert_url": format!("{}/v1/certs", oauth_endpoint),
-      "client_x509_cert_url": format!("{}/robot/v1/metadata/x509/457015483506-compute%40developer.gserviceaccount.com", oauth_server)
-    })
-}

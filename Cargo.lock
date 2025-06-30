@@ -3069,8 +3069,7 @@ dependencies = [
 [[package]]
 name = "gcp-bigquery-client"
 version = "0.25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8486e814c17f85f6cec0e555e85df7dacc87adcd917a2d2b240ce0f4bed5a4a8"
+source = "git+https://github.com/bpaquet/gcp-bigquery-client?rev=5a94dca#5a94dca45de2226eafb9d7d49dcfeab6274f9d0c"
 dependencies = [
  "async-stream",
  "async-trait",
