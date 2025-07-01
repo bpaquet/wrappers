@@ -57,3 +57,59 @@ pub(super) unsafe fn delete_wrappers_memctx(ctx: MemoryContext) {
         pg_sys::MemoryContextDelete(ctx)
     }
 }
+
+/// RAII guard for PostgreSQL memory context switching
+/// 
+/// Automatically restores the previous memory context when dropped,
+/// ensuring memory context switches are exception-safe.
+/// 
+/// # Example
+/// ```ignore
+/// let guard = MemoryContextGuard::new(new_context);
+/// // Do work in new_context
+/// // Previous context automatically restored when guard drops
+/// ```
+pub struct MemoryContextGuard {
+    previous_context: MemoryContext,
+}
+
+impl MemoryContextGuard {
+    /// Create a new memory context guard and switch to the specified context
+    /// 
+    /// # Safety
+    /// 
+    /// The caller must ensure:
+    /// - new_context is a valid PostgreSQL memory context
+    /// - The memory context will remain valid for the lifetime of the guard
+    pub unsafe fn new(new_context: MemoryContext) -> Self {
+        let previous_context = pg_sys::CurrentMemoryContext;
+        pg_sys::CurrentMemoryContext = new_context;
+        
+        Self { previous_context }
+    }
+    
+    /// Execute a closure in the specified memory context
+    /// 
+    /// This is a convenience method that creates a guard, executes the closure,
+    /// and ensures the context is restored even if the closure panics.
+    /// 
+    /// # Safety
+    /// 
+    /// The caller must ensure new_context is valid for the duration of the closure
+    pub unsafe fn with_context<F, R>(new_context: MemoryContext, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        let _guard = Self::new(new_context);
+        f()
+    }
+}
+
+impl Drop for MemoryContextGuard {
+    fn drop(&mut self) {
+        unsafe {
+            pg_sys::CurrentMemoryContext = self.previous_context;
+        }
+    }
+}
+
