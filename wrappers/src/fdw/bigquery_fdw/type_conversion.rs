@@ -96,6 +96,7 @@ fn convert_generic<A: BigQueryValueAccessor>(
     type_oid: pg_sys::Oid,
     column_identifier: &str, // For error messages
 ) -> BigQueryFdwResult<Option<Cell>> {
+    
     match type_oid {
         pg_sys::BOOLOID => Ok(accessor.get_bool()?.map(Cell::Bool)),
         
@@ -234,7 +235,35 @@ fn convert_generic<A: BigQueryValueAccessor>(
         }
         
         pg_sys::JSONBOID => {
-            Ok(accessor.get_json_value()?.map(|v| Cell::Json(JsonB(v))))
+            // BigQuery returns JSON as STRING type, so we need to try string first
+            match accessor.get_string()? {
+                Some(json_str) => {
+                    // Parse the JSON string into a serde_json::Value
+                    match serde_json::from_str::<serde_json::Value>(&json_str) {
+                        Ok(json_val) => Ok(Some(Cell::Json(JsonB(json_val)))),
+                        Err(_) => {
+                            // If parsing fails, fallback to trying as JSON value directly
+                            Ok(accessor.get_json_value()?.map(|v| Cell::Json(JsonB(v))))
+                        }
+                    }
+                }
+                None => {
+                    // Fallback to trying as JSON value directly
+                    Ok(accessor.get_json_value()?.map(|v| Cell::Json(JsonB(v))))
+                }
+            }
+        }
+        
+        // PostgreSQL JSON type (OID 114) - using raw OID value since no constant is defined  
+        type_oid if type_oid == pg_sys::Oid::from(114) => {
+            // For regular JSON type, return as string since PostgreSQL expects raw JSON text
+            match accessor.get_string()? {
+                Some(json_str) => Ok(Some(Cell::String(json_str))),
+                None => {
+                    // Fallback to trying as JSON value directly  
+                    Ok(accessor.get_json_value()?.map(|v| Cell::Json(JsonB(v))))
+                }
+            }
         }
         
         // For complex array types, we'll keep the existing specialized functions
